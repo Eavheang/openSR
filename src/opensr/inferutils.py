@@ -4,7 +4,7 @@
 sharpening. The 1 m grid is finer, but detail below ~2.5 m is not recovered.
 
     import opensr.inferutils
-    results = opensr.inferutils.run([(105.392986, 14.121299)], ["2026-10-29", "2026-11-08"])
+    results = opensr.inferutils.run([(105.392986, 14.121299)], ["2026-11-05", "2026-11-22"])
 """
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ from rasterio.windows import from_bounds
 from shapely.geometry import Point, shape
 
 PATCH = 512              # 10 m px per side = 5.12 km box
-SEARCH_DAYS = 10         # no pass on the exact date -> nearest within +/- this
+SEARCH_DAYS = 10         # no pass on the exact date -> nearest pass within +/- this (like S2DR3)
 STRETCH = 0.3            # reflectance shown as white in RGB
 SCALE = 4                # model: 10 m -> 2.5 m
 OUT_RES = 1.0            # final pixel size (m); 2.5 m -> 1 m by resampling
@@ -59,7 +59,8 @@ class Result:
     index: int                          # 1-based location index, also in the file name
     lon: float
     lat: float
-    date: str                           # requested date (the scene may be up to SEARCH_DAYS away)
+    date: str                           # requested date
+    scene_date: str | None = None       # acquisition date used (UTC); may differ from `date`
     path: str | None = None             # 1 m RGB GeoTIFF; None if the job failed
     preview: Image.Image | None = field(default=None, repr=False)  # centre 1 km, 10 m input | 1 m output
     error: str | None = None
@@ -95,10 +96,11 @@ def _points(lonlat):
 
 def _dates(date):
     """'YYYY-MM-DD' | datetime.date | list of either -> ['YYYY-MM-DD', ...]"""
-    dates = [str(d)[:10] for d in (date if isinstance(date, (list, tuple)) else [date])]
-    for d in dates:
-        datetime.strptime(d, "%Y-%m-%d")  # fail before any download, not inside a worker
-    return dates
+    dates = [d.strftime("%Y-%m-%d") if hasattr(d, "strftime") else d
+             for d in (date if isinstance(date, (list, tuple)) else [date])]
+    # Strict ("2026-11-235" fails) and zero-padded ("2026-1-5" -> "2026-01-05"),
+    # failing here before any download, not inside a worker.
+    return [datetime.strptime(d, "%Y-%m-%d").date().isoformat() for d in dates]
 
 
 # ---------------- Model ----------------
@@ -198,7 +200,8 @@ def _search_date(date, points):
 
 
 def _find_scenes(lon, lat, scenes):
-    """Scenes covering the point: nearest date first, then least cloudy."""
+    """Scenes covering the point, S2DR3-style: the requested date if there is a pass,
+    else the nearest pass date (ties: least cloudy); any cloud cover is accepted."""
     d0, items = scenes
     hits = [i for i, fp in items if fp.contains(Point(lon, lat))]
     return sorted(hits, key=lambda i: (abs((i.datetime.date() - d0).days),
@@ -243,7 +246,8 @@ def _run_job(idx, lon, lat, scenes, run_dir):
         if (_read_window(item, "SCL", left, top, Resampling.nearest) == 0).mean() < 0.2:
             break  # skip swath-edge scenes that are mostly empty
     else:
-        raise RuntimeError(f"no usable Sentinel-2 scene within +/-{SEARCH_DAYS} days")
+        raise RuntimeError(f"no usable Sentinel-2 scene within +/-{SEARCH_DAYS} days of {scenes[0]}")
+    scene_date = item.datetime.date().isoformat()
 
     with ThreadPoolExecutor(len(BANDS)) as pool:
         lr = np.stack(list(pool.map(lambda b: _read_band(item, b, left, top), BANDS)))
@@ -260,7 +264,8 @@ def _run_job(idx, lon, lat, scenes, run_dir):
                        transform=from_origin(left, top, OUT_RES, OUT_RES), photometric="ycbcr",
                        compress="jpeg", jpeg_quality=92, tiled=True) as dst:
         dst.write(tci)
-        dst.update_tags(lon=lon, lat=lat, date=scenes[0].isoformat(), source=item.id)
+        dst.update_tags(lon=lon, lat=lat, date=scenes[0].isoformat(), scene_date=scene_date,
+                        source=item.id)
     os.replace(tmp, path)
 
     sr_crop = Image.fromarray(_center(tci, round(500 / OUT_RES)).transpose(1, 2, 0))
@@ -268,7 +273,7 @@ def _run_job(idx, lon, lat, scenes, run_dir):
     prev = Image.new("RGB", (2 * sr_crop.width + 8, sr_crop.height), "white")
     prev.paste(lr_crop.resize(sr_crop.size, Image.NEAREST), (0, 0))
     prev.paste(sr_crop, (sr_crop.width + 8, 0))
-    return path, prev
+    return path, prev, scene_date
 
 
 # ---------------- Public API ----------------
@@ -294,8 +299,12 @@ def run(lonlat, date, out_dir="opensr_out", location=None):
 
     lonlat:   (lon, lat), a list of (lon, lat), or CSV text / a CSV file path
               with lon in the first column and lat in the second (header optional).
-    date:     "YYYY-MM-DD" or a list of them. With no pass on that exact day,
-              the nearest scene within +/- SEARCH_DAYS days is used.
+    date:     "YYYY-MM-DD" or a list of them: the UTC acquisition date (the date in
+              the Sentinel-2 product name). As in S2DR3, the scene of that day is
+              used if there is a pass, cloudy or not; otherwise (no pass, or the
+              point is in the black swath edge) the nearest pass within
+              +/- SEARCH_DAYS days. Result.scene_date and the printout say which
+              date was actually used.
     out_dir:  each call writes a new folder in out_dir plus a .zip of it.
     location: name for that folder: {out_dir}/output_<date>_<location>/, with (1),
               (2)... added if it already exists. Without a name:
@@ -319,7 +328,10 @@ def run(lonlat, date, out_dir="opensr_out", location=None):
         for n, f in enumerate(as_completed(futs), 1):
             r = futs[f]
             try:
-                r.path, r.preview = f.result()
+                r.path, r.preview, r.scene_date = f.result()
+                if r.scene_date != r.date:
+                    print(f"\nNOTE #{r.index} ({r.lon}, {r.lat}): no usable pass on {r.date},"
+                          f" used {r.scene_date}")
             except Exception as e:
                 r.error = str(e)
                 print(f"\nFAIL #{r.index} ({r.lon}, {r.lat}) {r.date}: {e}")
@@ -330,7 +342,9 @@ def run(lonlat, date, out_dir="opensr_out", location=None):
         for name in sorted(os.listdir(run_dir)):
             z.write(os.path.join(run_dir, name), name)
     ok = sum(r.error is None for r in jobs)
-    print(f"\rDone: {ok} ok, {len(jobs) - ok} failed. Saved: {run_dir}/  +  {zip_path}")
+    moved = sum(r.error is None and r.scene_date != r.date for r in jobs)
+    print(f"\rDone: {ok} ok ({moved} from a nearby date), {len(jobs) - ok} failed."
+          f" Saved: {run_dir}/  +  {zip_path}")
     _show_previews(jobs)
     return jobs
 
@@ -346,5 +360,6 @@ def _show_previews(jobs):
         return
     for r in jobs:
         if r.preview:
-            print(f"#{r.index} ({r.lon}, {r.lat}) {r.date}  {os.path.basename(r.path)}")
+            used = "" if r.scene_date == r.date else f" -> scene {r.scene_date}"
+            print(f"#{r.index} ({r.lon}, {r.lat}) {r.date}{used}  {os.path.basename(r.path)}")
             display(r.preview)
